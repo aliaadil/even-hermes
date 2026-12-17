@@ -1,8 +1,9 @@
 // A `codex app-server` look-alike. Even Terminal believes it is driving Codex; every thread is a
 // Hermes session and every turn is a Hermes `prompt.submit`. Hermes keeps running its own tools,
 // skills and memory — this process only relays what happens.
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { WebSocketServer } from "ws";
 import { CONFIG_DIR } from "./config.js";
 import { HermesRpcError } from "./hermes-client.js";
@@ -88,9 +89,15 @@ export class AppServer {
   async #dispatch(method, params) {
     switch (method) {
       case "initialize":
-        return { userAgent: `even-hermes/${this.version}` };
+        return {
+          codexHome: CONFIG_DIR,
+          platformFamily: process.platform === "win32" ? "windows" : "unix",
+          platformOs: process.platform,
+          userAgent: `even-hermes/${this.version}`,
+        };
+      case "account/read":
       case "account/get":
-        return { account: { type: "hermes", email: this.model || "Hermes Agent", planType: this.config.gateway.mode } };
+        return { account: { type: "apiKey" }, requiresOpenaiAuth: false };
       case "thread/list":
         return this.#threadList(params);
       case "thread/read":
@@ -98,11 +105,11 @@ export class AppServer {
       case "thread/turns/list":
         return this.#turnsList(String(params.threadId ?? ""));
       case "thread/start":
-        return { thread: await this.#threadStart(params) };
+        return await this.#threadStart(params);
       case "thread/resume":
         return this.#threadResume(params);
       case "turn/start":
-        return { turn: await this.#turnStart(params) };
+        return await this.#turnStart(params);
       case "turn/interrupt":
         return this.#turnInterrupt(String(params.threadId ?? ""));
       case "thread/unsubscribe":
@@ -114,15 +121,46 @@ export class AppServer {
 
   // ── threads ──────────────────────────────────────────────────────────────────────────────────
 
+  #cwd(value) {
+    if (typeof value === "string" && value && isAbsolute(value)) return value;
+    const base = this.config.session.cwd || process.cwd();
+    return isAbsolute(base) ? base : process.cwd();
+  }
+
   #wire(thread, extra = {}) {
+    const active = Boolean(thread.turn && !thread.turn.done);
+    const createdAt = Math.floor(Number(thread.createdAt) || Date.now() / 1000);
+    const updatedAt = Math.floor(Number(thread.updatedAt) || createdAt);
+    const { cwd: extraCwd, ...rest } = extra;
     return {
       id: thread.id,
       name: thread.title || null,
       preview: thread.preview || thread.title || "Hermes session",
-      cwd: thread.cwd || "",
-      createdAt: thread.createdAt,
-      updatedAt: thread.updatedAt ?? thread.createdAt,
-      status: { type: thread.turn && !thread.turn.done ? "active" : "idle" },
+      cwd: this.#cwd(extraCwd || thread.cwd),
+      createdAt,
+      updatedAt,
+      cliVersion: `even-hermes/${this.version}`,
+      ephemeral: false,
+      modelProvider: "hermes",
+      projectId: null,
+      sessionId: thread.id,
+      source: "appServer",
+      status: active ? { type: "active", activeFlags: [] } : { type: "idle" },
+      turns: [],
+      ...rest,
+    };
+  }
+
+  /** ThreadStartResponse / ThreadResumeResponse envelope required by newer Codex app-server clients. */
+  #threadResponse(thread, extra = {}) {
+    return {
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      cwd: this.#cwd(thread.cwd),
+      model: this.model || "hermes-agent",
+      modelProvider: "hermes",
+      sandbox: { type: "dangerFullAccess" },
+      thread: this.#wire(thread),
       ...extra,
     };
   }
@@ -145,15 +183,26 @@ export class AppServer {
 
   async #threadList(params) {
     const limit = Math.min(Number(params.limit) || this.config.listLimit, 100);
-    const { sessions = [] } = await this.hermes.call("session.list", this.#profiled({ limit }));
-    const data = sessions.map((row) => {
+    const query = this.#profiled({ limit: Math.min(Math.max(limit * 4, 100), 200) });
+    let result;
+    try {
+      // Hermes v1.0+ defaults session.list to live sessions only; the stored scope lists history.
+      result = await this.hermes.call("session.list", { ...query, scope: "stored", picker: true });
+    } catch (err) {
+      if (err instanceof HermesRpcError && err.code === 4001) result = await this.hermes.call("session.list", query);
+      else throw err;
+    }
+    const hidden = new Set(["cron", "webhook", "push", "kanban", "tool", "oneshot", "api_server"]);
+    const { sessions = [] } = result;
+    const data = sessions.filter((row) => !hidden.has(String(row.source || ""))).slice(0, limit).map((row) => {
+      const created = row.started_at || Date.now() / 1000;
       const thread = this.#remember(String(row.id), {
-        title: row.title || "", preview: row.preview || "",
-        createdAt: row.started_at || Date.now() / 1000,
+        title: row.title || row.preview || "", preview: row.preview || row.title || "",
+        createdAt: created, updatedAt: row.last_active_at || row.updated_at || created,
       });
       // Hermes sessions are not tied to a directory; report the one the caller is browsing so
       // directory-scoped pickers still show every conversation.
-      return this.#wire(thread, { cwd: thread.cwd || params.cwd || "" });
+      return this.#wire(thread, { cwd: row.cwd || thread.cwd || params.cwd || "" });
     });
     return { data, nextCursor: null };
   }
@@ -184,18 +233,20 @@ export class AppServer {
   async #threadStart(params) {
     const cwd = typeof params.cwd === "string" ? params.cwd : "";
     const s = this.config.session;
-    const create = this.#profiled({ source: s.source || "even-terminal" });
+    const source = ["acp", "cli", "gui", "oneshot", "tool", "tui"].includes(s.source) ? s.source : "gui";
+    const create = this.#profiled({ source });
     if (cwd) create.cwd = cwd;
     if (s.model) create.model = s.model;
     if (s.reasoningEffort) create.reasoning_effort = s.reasoningEffort;
     const res = await this.hermes.call("session.create", create);
     const id = String(res.stored_session_id || res.session_id);
     const thread = this.#remember(id, { cwd, runtimeId: res.session_id, history: [], createdAt: Date.now() / 1000 });
+    if (Number.isInteger(res.execution_generation)) thread.executionGeneration = res.execution_generation;
     this.byRuntime.set(res.session_id, id);
     this.model = res.info?.model || this.model;
     this.#persist(thread);
     this.log(`thread ${id} started (runtime ${res.session_id})`);
-    return this.#wire(thread);
+    return this.#threadResponse(thread);
   }
 
   async #threadResume(params) {
@@ -206,11 +257,15 @@ export class AppServer {
       thread.cwd = params.cwd;
       this.#persist(thread);
     }
-    const result = { thread: this.#wire(thread) };
+    const result = this.#threadResponse(thread);
     if (params.initialTurnsPage) {
-      result.initialTurnsPage = { data: thread.turn && !thread.turn.done ? [thread.turn.snapshot()] : [], nextCursor: null };
+      const data = thread.turn && !thread.turn.done ? [thread.turn.snapshot()] : [];
+      result.initialTurnsPage = { data, nextCursor: null, backwardsCursor: null };
+      if (!params.excludeTurns) result.thread.turns = await this.#history(thread);
     } else if (!params.excludeTurns) {
-      result.thread.turns = await this.#history(thread);
+      const turns = await this.#history(thread);
+      result.thread.turns = turns;
+      result.initialTurnsPage = { data: turns, nextCursor: null, backwardsCursor: null };
     }
     return result;
   }
@@ -220,12 +275,13 @@ export class AppServer {
     if (thread.runtimeId) return thread.runtimeId;
     let res;
     try {
-      res = await this.hermes.call("session.resume", { session_id: thread.id, lazy: true, source: this.config.session.source || "even-terminal" }, 120000);
+      res = await this.hermes.call("session.resume", { session_id: thread.id }, 120000);
     } catch (err) {
       if (err instanceof HermesRpcError) throw new RpcError(THREAD_NOT_FOUND, `thread not found: ${thread.id} (${err.message})`);
       throw err;
     }
     thread.runtimeId = res.session_id;
+    if (Number.isInteger(res.execution_generation)) thread.executionGeneration = res.execution_generation;
     thread.history = transcriptToTurns(res.messages, this.config.session.firstPromptNote);
     thread.noted = thread.noted || thread.history.length > 0;
     this.byRuntime.set(res.session_id, thread.id);
@@ -250,19 +306,24 @@ export class AppServer {
 
     const note = this.config.session.firstPromptNote;
     const outgoing = !thread.noted && note ? `${note}\n\n${text}` : text;
-    const submit = async () => this.hermes.call("prompt.submit", { session_id: await this.#ensureLive(thread), text: outgoing });
+    const submit = async () => {
+      const sessionId = await this.#ensureLive(thread);
+      return this.hermes.call("prompt.submit", { session_id: sessionId, text: outgoing, submission_id: randomUUID() });
+    };
     // Hermes can start streaming before `prompt.submit` returns; hold those events until the
     // client has the turn id, then replay them in order.
     thread.early = [];
     try {
       try {
-        await submit();
+        const receipt = await submit();
+        if (Number.isInteger(receipt?.execution_generation)) thread.executionGeneration = receipt.execution_generation;
       } catch (err) {
         if (!(err instanceof HermesRpcError)) throw err;
         // The runtime id went stale (gateway restarted, session reaped): re-attach once.
         this.byRuntime.delete(thread.runtimeId);
         thread.runtimeId = null;
-        await submit();
+        const receipt = await submit();
+        if (Number.isInteger(receipt?.execution_generation)) thread.executionGeneration = receipt.execution_generation;
       }
     } catch (err) {
       thread.early = null;
@@ -273,7 +334,7 @@ export class AppServer {
     if (!thread.preview) thread.preview = text.slice(0, 80);
     this.#persist(thread);
 
-    const turn = new TurnTranslator(threadId, (method, p) => this.#notify(method, p), this.config.hud);
+    const turn = new TurnTranslator(threadId, (method, p) => this.#notify(method, p), { ...this.config.hud, cwd: this.#cwd(thread.cwd) });
     thread.turn = turn;
     // The reply must reach the client before the turn's first notification.
     setImmediate(() => {
@@ -283,12 +344,12 @@ export class AppServer {
       for (const evt of early) turn.handle(evt.type, evt.payload ?? {});
       if (turn.done) this.#sealTurn(thread);
     });
-    return { id: turn.turnId, status: "inProgress", items: [] };
+    return { turn: turn.snapshot() };
   }
 
   /** A turn answered by the bridge itself (HUD demo, tool replay): Hermes never sees it. */
   #playLocal(thread, text, script) {
-    const turn = new TurnTranslator(thread.id, (method, p) => this.#notify(method, p), { ...this.config.hud, ...script.hud });
+    const turn = new TurnTranslator(thread.id, (method, p) => this.#notify(method, p), { ...this.config.hud, ...script.hud, cwd: this.#cwd(thread.cwd) });
     turn.local = true;
     thread.turn = turn;
     thread.localTimers = [];
@@ -300,7 +361,7 @@ export class AppServer {
     }, at += delay));
     step(0, () => turn.start(text));
     for (const [delay, type, payload] of script.events) step(delay, () => turn.handle(type, payload));
-    return { id: turn.turnId, status: "inProgress", items: [] };
+    return { turn: turn.snapshot() };
   }
 
   async #turnInterrupt(threadId) {
@@ -311,7 +372,18 @@ export class AppServer {
       return {};
     }
     if (thread?.runtimeId) {
-      await this.hermes.call("session.interrupt", { session_id: thread.runtimeId }).catch((err) => this.log(`interrupt failed: ${err.message}`));
+      const params = { session_id: thread.runtimeId };
+      if (Number.isInteger(thread.executionGeneration)) params.execution_generation = thread.executionGeneration;
+      try {
+        await this.hermes.call("session.interrupt", params);
+      } catch (err) {
+        // Newer Hermes requires execution_generation; older Hermes rejects it as an unknown key.
+        if (Number.isInteger(params.execution_generation) && err instanceof HermesRpcError && err.code === 4001) {
+          await this.hermes.call("session.interrupt", { session_id: thread.runtimeId }).catch((e) => this.log(`interrupt failed: ${e.message}`));
+        } else {
+          this.log(`interrupt failed: ${err.message}`);
+        }
+      }
     }
     return {};
   }
@@ -397,9 +469,9 @@ export class AppServer {
       availableDecisions.push("decline");
       this.requests.set(requestId, { hermesId, method, threadId: thread.id, offered });
       return this.#request(requestId, "item/commandExecution/requestApproval", {
-        threadId: thread.id, turnId, itemId: `approval_${requestId}`,
+        threadId: thread.id, turnId, itemId: `approval_${requestId}`, startedAtMs: Date.now(),
         command: String(params.command || params.description || params.tool_name || "Hermes action"),
-        reason: String(params.description ?? ""), cwd: thread.cwd, availableDecisions,
+        reason: String(params.description ?? ""), cwd: this.#cwd(thread.cwd), availableDecisions,
       });
     }
     if (method === "clarify") {
@@ -410,7 +482,7 @@ export class AppServer {
           options: (q.choices ?? []).map((label) => ({ label: String(label), description: "" })),
         }));
       this.requests.set(requestId, { hermesId, method, threadId: thread.id, batch, questions });
-      return this.#request(requestId, "item/tool/requestUserInput", { threadId: thread.id, turnId, itemId: `clarify_${requestId}`, questions });
+      return this.#request(requestId, "item/tool/requestUserInput", { threadId: thread.id, turnId, itemId: `clarify_${requestId}`, isBlocking: true, questions });
     }
     // sudo / secret / vault prompts and desktop-only bridges cannot be answered from a HUD.
     this.log(`declining unsupported Hermes request: ${method}`);

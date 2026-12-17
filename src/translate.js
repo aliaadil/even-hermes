@@ -16,7 +16,7 @@ function stringify(value, max = 4000) {
 }
 
 /** Shape a Hermes tool call as the closest codex thread item. */
-export function toolItem(id, payload, done) {
+export function toolItem(id, payload, done, cwd = process.cwd()) {
   const name = String(payload?.name ?? "tool");
   const args = payload?.args && typeof payload.args === "object" ? payload.args : {};
   const result = payload?.result;
@@ -25,14 +25,14 @@ export function toolItem(id, payload, done) {
   const status = !done ? "inProgress" : failed ? "failed" : "completed";
 
   if (typeof args.command === "string" && args.command) {
-    const item = { type: "commandExecution", id, command: args.command, status };
-    if (typeof args.workdir === "string") item.cwd = args.workdir;
+    const item = { type: "commandExecution", id, command: args.command, commandActions: [], status, cwd: String(args.workdir || cwd) };
     if (done) {
       const out = result && typeof result === "object"
         ? [result.output, result.error].filter((s) => typeof s === "string" && s).join("\n")
         : stringify(payload?.result_text ?? result);
       item.aggregatedOutput = stringify(out);
-      if (typeof result?.exit_code === "number") item.exitCode = result.exit_code;
+      if (Number.isInteger(result?.exit_code)) item.exitCode = result.exit_code;
+      else item.exitCode = null;
     }
     return item;
   }
@@ -42,7 +42,7 @@ export function toolItem(id, payload, done) {
   // `tool.generating` names the tool before its args exist: pick the shape from the name alone so
   // the item keeps one type from the first indicator through completion.
   if (!done && !Object.keys(args).length) {
-    if (SHELL_TOOL.test(name)) return { type: "commandExecution", id, command: "", status };
+    if (SHELL_TOOL.test(name)) return { type: "commandExecution", id, command: "", commandActions: [], status, cwd: String(cwd) };
     if (SEARCH_TOOL.test(name)) return { type: "webSearch", id, query: "", status };
     if (FILE_TOOL.test(name)) return { type: "fileChange", id, status, changes: [] };
   }
@@ -50,13 +50,13 @@ export function toolItem(id, payload, done) {
   if (FILE_TOOL.test(name) && typeof path === "string") {
     return {
       type: "fileChange", id, status,
-      changes: [{ path, kind: "update", diff: done ? String(payload?.inline_diff ?? "") : "" }],
+      changes: [{ path, kind: { type: "update" }, diff: done ? String(payload?.inline_diff ?? "") : "" }],
     };
   }
   // Everything else: the HUD prints free text only for shell rows ("Shell <command>"), and a bare
   // "Mcp" says nothing about what ran, so the row carries a one-line label as its command.
   // A failed row looks like any other on the HUD, so the label says it.
-  const item = { type: "commandExecution", id, command: `${failed ? "✗ " : ""}${toolLabel(name, args)}`, status };
+  const item = { type: "commandExecution", id, command: `${failed ? "✗ " : ""}${toolLabel(name, args)}`, commandActions: [], status, cwd: String(cwd) };
   if (done) item.aggregatedOutput = stringify(payload?.summary ?? payload?.result_text ?? result);
   return item;
 }
@@ -111,9 +111,10 @@ export class TurnTranslator {
     this.emit = emit;
     this.labelAt = opts.labelAt === "start" ? "start" : "end";
     this.recap = Boolean(opts.recap);
+    this.cwd = typeof opts.cwd === "string" && opts.cwd ? opts.cwd : process.cwd();
     this.ran = []; // { name, label, failed } per finished tool, for the recap and "what did you run"
     this.turnId = newId("turn");
-    this.startedAt = Date.now() / 1000;
+    this.startedAt = Date.now();
     this.items = [];
     this.open = null; // the streaming reasoning / agentMessage item, if any
     this.tools = new Map(); // hermes tool_id → item id
@@ -129,7 +130,7 @@ export class TurnTranslator {
   }
 
   start(userText) {
-    this.emit("thread/status/changed", { threadId: this.threadId, status: { type: "active" } });
+    this.emit("thread/status/changed", { threadId: this.threadId, status: { type: "active", activeFlags: [] } });
     this.emit("turn/started", { threadId: this.threadId, turn: this.snapshot() });
     const item = { type: "userMessage", id: newId("msg"), content: [{ type: "text", text: userText }] };
     this.#started(item);
@@ -151,7 +152,7 @@ export class TurnTranslator {
         this.#closeOpen();
         const pending = { name: String(payload.name ?? "tool"), id: newId("tool") };
         this.generating.push(pending);
-        this.#started(toolItem(pending.id, { name: pending.name }, false));
+        this.#started(toolItem(pending.id, { name: pending.name }, false, this.cwd));
         return;
       }
       case "status.update":
@@ -174,19 +175,19 @@ export class TurnTranslator {
         const at = this.generating.findIndex((g) => g.name === String(payload.name ?? "tool"));
         const id = at === -1 ? newId("tool") : this.generating.splice(at, 1)[0].id;
         this.tools.set(String(payload.tool_id ?? id), id);
-        this.#started(toolItem(id, payload, false));
+        this.#started(toolItem(id, payload, false, this.cwd));
         if (this.labelAt === "start" && isLabeled(payload)) {
           this.early.add(id);
-          this.#completed({ ...toolItem(id, payload, false), status: "completed" });
+          this.#completed({ ...toolItem(id, payload, false, this.cwd), status: "completed" });
         }
         return;
       }
       case "tool.complete": {
         const key = String(payload.tool_id ?? "");
         const id = this.tools.get(key) ?? newId("tool");
-        if (!this.tools.has(key)) this.#started(toolItem(id, payload, false));
+        if (!this.tools.has(key)) this.#started(toolItem(id, payload, false, this.cwd));
         this.tools.delete(key);
-        const item = toolItem(id, payload, true);
+        const item = toolItem(id, payload, true, this.cwd);
         const name = String(payload.name ?? "tool");
         this.ran.push({ name, label: item.command?.replace(/^✗ /, "") ?? (item.query ? `search ${item.query}` : item.changes?.[0]?.path ? `edit ${item.changes[0].path}` : name), failed: item.status === "failed" });
         if (this.early.delete(id)) { // the HUD already closed this row; keep the snapshot truthful
@@ -222,7 +223,7 @@ export class TurnTranslator {
       const item = this.items.find((i) => i.id === id);
       if (item && !this.early.has(id)) this.#completed({ ...item, status: "failed" });
     }
-    const recap = this.recap ? recapLine(this.ran, Date.now() / 1000 - this.startedAt) : "";
+    const recap = this.recap ? recapLine(this.ran, (Date.now() - this.startedAt) / 1000) : "";
     if (recap) {
       // The HUD concatenates a turn's messages, so the recap brings its own paragraph break.
       const item = { type: "agentMessage", id: newId("msg"), text: `\n\n${recap}` };
@@ -237,7 +238,7 @@ export class TurnTranslator {
     const usage = payload.usage ?? {};
     const turn = {
       ...this.snapshot(status),
-      completedAt: Date.now() / 1000,
+      completedAt: Date.now(),
       usage: { inputTokens: Number(usage.input ?? usage.prompt ?? 0), outputTokens: Number(usage.output ?? usage.completion ?? 0) },
     };
     if (status === "failed") turn.error = { message: String(payload.error ?? payload.failure_reason ?? payload.warning ?? "Turn failed") };
@@ -281,7 +282,7 @@ export class TurnTranslator {
     const command = toolLabel(kind === "status" ? "status:" : `${kind}:`, { text });
     if (this.status?.command === command) return;
     this.#closeStatus();
-    this.status = { type: "commandExecution", id: newId("sts"), command, status: "inProgress" };
+    this.status = { type: "commandExecution", id: newId("sts"), command, commandActions: [], status: "inProgress", cwd: String(this.cwd) };
     this.#started(this.status);
   }
 
@@ -301,13 +302,13 @@ export class TurnTranslator {
 
   #started(item) {
     this.items.push(item);
-    this.emit("item/started", { threadId: this.threadId, turnId: this.turnId, item });
+    this.emit("item/started", { threadId: this.threadId, turnId: this.turnId, item, startedAtMs: Date.now() });
   }
 
   #completed(item) {
     const idx = this.items.findIndex((i) => i.id === item.id);
     if (idx !== -1) this.items[idx] = item;
-    this.emit("item/completed", { threadId: this.threadId, turnId: this.turnId, item });
+    this.emit("item/completed", { threadId: this.threadId, turnId: this.turnId, item, completedAtMs: Date.now() });
   }
 }
 
@@ -316,7 +317,10 @@ export function transcriptToTurns(messages, firstPromptNote = "") {
   const turns = [];
   let current = null;
   for (const [i, m] of (messages ?? []).entries()) {
-    let text = typeof m?.text === "string" ? m.text.trim() : "";
+    let raw = typeof m?.text === "string" ? m.text : m?.content;
+    if (Array.isArray(raw)) raw = raw.map((part) => typeof part === "string" ? part : typeof part?.text === "string" ? part.text : "").join("");
+    else if (raw && typeof raw === "object" && typeof raw.text === "string") raw = raw.text;
+    let text = typeof raw === "string" ? raw.trim() : "";
     if (firstPromptNote && m?.role === "user" && text.startsWith(firstPromptNote)) text = text.slice(firstPromptNote.length).trim();
     if (m?.display_kind === "hidden") continue;
     if (m?.role === "user") {

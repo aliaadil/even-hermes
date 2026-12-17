@@ -24,7 +24,7 @@ const DEFAULTS = {
     hermesDir: "",
   },
   session: {
-    source: "even-terminal",
+    source: "gui",
     model: "",
     profile: "",
     reasoningEffort: "",
