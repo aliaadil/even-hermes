@@ -87,6 +87,11 @@ if (args[0] === "--help" || args[0] === "-h") {
   const forwarded = args.includes("--provider") ? args : [...args, "--provider", "codex"];
   const config = loadConfig(); // also fails early on a broken config rather than inside a spawned child
   const env = { ...process.env, PATH: `${shimDir}${delimiter}${process.env.PATH ?? ""}` };
+  // Hide Even Terminal 0.20.1's native Hermes provider: it would own the same Hermes home and fail;
+  // the bridge exposes Hermes through the Codex/Claude providers instead.
+  if (!env.EVEN_TERMINAL_HERMES_EXECUTABLE) {
+    env.EVEN_TERMINAL_HERMES_EXECUTABLE = join(shimDir, "hermes-not-used-by-bridge");
+  }
   const hermesAt = config.gateway.mode === "ws" ? `Hermes at ${config.gateway.url}` : "a private Hermes on this machine";
   let claudeGoes;
   if (config.providers.claude === "hermes") {

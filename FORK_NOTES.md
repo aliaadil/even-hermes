@@ -13,7 +13,9 @@ This fork keeps the original `CocaKova/even-hermes` bridge behaviour while addin
   - `session.interrupt` with `execution_generation` (falling back to the legacy call)
   - transcript messages read from both `text` and `content`
 
-It also defaults `providers.claude` and `providers.codex` to Hermes (`"hermes"`) when configured locally.
+It also defaults `providers.claude` and `providers.codex` to Hermes (`"hermes"`) when configured locally,
+and hides Even Terminal's native `hermes` provider so it cannot be selected instead of the bridge
+(Hermes is reached through Even Terminal's Codex and Claude provider slots).
 
 ## Keeping in sync with upstream
 
